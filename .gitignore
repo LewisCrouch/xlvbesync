@@ -15,6 +15,7 @@ dist/
 .xlvbesync-state.json
 *.xlvbesync.log
 scripts/xlvbesync-capability-report.txt
+scripts/xlvbesync-capability-report-py.txt
 
 # ---- Excel lock / owner files ----
 # Created by Excel while a workbook or add-in is open.

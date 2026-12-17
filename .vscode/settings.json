@@ -5,6 +5,9 @@
     "*.frm": "vb",
     "*.dcm": "vb"
   },
+  "workbench.editorAssociations": {
+    "*.frm": "xlvbesync.formDesigner"
+  },
   "files.encoding": "utf8",
   "[vb]": {
     "editor.insertSpaces": true,

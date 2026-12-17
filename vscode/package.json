@@ -55,6 +55,37 @@
       {
         "command": "xlvbesync.viewCode",
         "title": "xlvbesync: View Code"
+      },
+      {
+        "command": "xlvbesync.designerUndo",
+        "title": "xlvbesync: Undo Form Edit"
+      },
+      {
+        "command": "xlvbesync.designerRedo",
+        "title": "xlvbesync: Redo Form Edit"
+      },
+      {
+        "command": "xlvbesync.designerDelete",
+        "title": "xlvbesync: Delete Control"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "xlvbesync.designerUndo",
+        "key": "ctrl+z",
+        "mac": "cmd+z",
+        "when": "activeCustomEditorId == xlvbesync.formDesigner"
+      },
+      {
+        "command": "xlvbesync.designerRedo",
+        "key": "ctrl+y",
+        "mac": "cmd+y",
+        "when": "activeCustomEditorId == xlvbesync.formDesigner"
+      },
+      {
+        "command": "xlvbesync.designerDelete",
+        "key": "delete",
+        "when": "activeCustomEditorId == xlvbesync.formDesigner"
       }
     ],
     "menus": {

@@ -13,6 +13,9 @@
 # Userform binary resources: layout and embedded images. Not diffable.
 *.frx binary
 
+# WebView2 host assemblies vendored for the capability probe.
+*.dll binary
+
 # ---- Excel binaries ----
 *.xlsm binary
 *.xlam binary

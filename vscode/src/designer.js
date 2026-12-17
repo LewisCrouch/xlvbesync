@@ -320,6 +320,11 @@ function registerDesigner(context, hooks) {
     }),
     vscode.commands.registerCommand('xlvbesync.newUserForm', () => provider.newUserForm()),
     vscode.commands.registerCommand('xlvbesync.viewCode', () => provider.viewActiveCode()),
+    vscode.commands.registerCommand('xlvbesync.designerUndo', () => vscode.commands.executeCommand('undo')),
+    vscode.commands.registerCommand('xlvbesync.designerRedo', () => vscode.commands.executeCommand('redo')),
+    vscode.commands.registerCommand('xlvbesync.designerDelete', () => {
+      if (provider.active && provider.active.post) provider.active.post({ type: 'delete' });
+    }),
     { dispose: () => provider.dispose() }
   );
 }

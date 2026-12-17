@@ -77,7 +77,14 @@ def canonical_type(raw: str) -> str:
         key = key[1:]
     if key.startswith("i") and key[1:] in _TYPE_BY_KEY:
         key = key[1:]
-    return _TYPE_BY_KEY.get(key, "")
+    found = _TYPE_BY_KEY.get(key, "")
+    if found:
+        return found
+    # The designer type info is often ILabelControl / ICommandButton, not Label.
+    for name, canonical in sorted(_TYPE_BY_KEY.items(), key=lambda item: len(item[0]), reverse=True):
+        if name in key:
+            return canonical
+    return ""
 
 
 def prog_id_for(type_name: str) -> str:
@@ -188,8 +195,9 @@ def _read_font(font: Any) -> dict[str, Any]:
 
 
 # The controls returned by Designer.Controls do not expose a Properties
-# collection over IDispatch. The names come from the type info instead, and
-# values are read and written as ordinary attributes (``control.Caption``).
+# collection over IDispatch. The default type info is only the container
+# extender, so the VBE names below are read with getattr on the control and
+# on its inner Object.
 _SKIP_READ = {
     "Parent",
     "Controls",
@@ -202,6 +210,52 @@ _SKIP_READ = {
     "Properties",
     "Application",
     "ActiveControl",
+    "SelStart",
+    "SelLength",
+    "SelText",
+}
+
+_COMMON_PROPS = (
+    "Left", "Top", "Width", "Height", "Visible", "Enabled", "TabIndex", "TabStop",
+    "Tag", "ControlTipText", "HelpContextID", "MousePointer", "Font",
+    "BackColor", "ForeColor", "BorderColor", "BorderStyle", "SpecialEffect", "BackStyle",
+)
+_CAPTION_PROPS = ("Caption", "AutoSize", "WordWrap", "TextAlign", "Accelerator")
+_CONTROL_PROPS: dict[str, tuple[str, ...]] = {
+    "Label": _COMMON_PROPS + _CAPTION_PROPS,
+    "CommandButton": _COMMON_PROPS + _CAPTION_PROPS + (
+        "Cancel", "Default", "Locked", "Value", "TakeFocusOnClick", "PicturePosition",
+    ),
+    "CheckBox": _COMMON_PROPS + _CAPTION_PROPS + ("Alignment", "Value", "TripleState", "Locked"),
+    "OptionButton": _COMMON_PROPS + _CAPTION_PROPS + ("Alignment", "Value", "TripleState", "GroupName", "Locked"),
+    "ToggleButton": _COMMON_PROPS + _CAPTION_PROPS + ("Value", "TripleState", "Locked", "PicturePosition"),
+    "TextBox": _COMMON_PROPS + (
+        "Text", "Value", "MultiLine", "PasswordChar", "MaxLength", "ScrollBars", "WordWrap",
+        "TextAlign", "EnterKeyBehavior", "HideSelection", "IntegralHeight", "Locked", "AutoTab",
+        "AutoWordSelect", "SelectionMargin", "TabKeyBehavior",
+    ),
+    "ComboBox": _COMMON_PROPS + (
+        "Text", "Value", "ListStyle", "MatchEntry", "MatchRequired", "DropButtonStyle",
+        "ShowDropButtonWhen", "BoundColumn", "ColumnCount", "ColumnWidths", "ListRows",
+        "ListWidth", "TextColumn", "Style", "Locked",
+    ),
+    "ListBox": _COMMON_PROPS + (
+        "Text", "Value", "ListStyle", "MultiSelect", "MatchEntry", "BoundColumn", "ColumnCount",
+        "ColumnWidths", "IntegralHeight", "TextColumn", "Locked",
+    ),
+    "Frame": _COMMON_PROPS + (
+        "Caption", "Cycle", "KeepScrollBarsVisible", "ScrollBars", "Zoom", "PictureSizeMode",
+        "PictureAlignment", "PictureTiling",
+    ),
+    "ScrollBar": _COMMON_PROPS + ("Max", "Min", "Value", "SmallChange", "LargeChange", "Delay", "Orientation", "ProportionalThumb"),
+    "SpinButton": _COMMON_PROPS + ("Max", "Min", "Value", "SmallChange", "Delay", "Orientation"),
+    "Image": _COMMON_PROPS + ("PictureSizeMode", "PictureAlignment", "PictureTiling", "AutoSize", "BorderStyle"),
+    "MultiPage": _COMMON_PROPS + ("Value", "Style", "TabOrientation", "MultiRow", "TabFixedWidth", "TabFixedHeight"),
+    "TabStrip": _COMMON_PROPS + ("Value", "Style", "TabOrientation", "MultiRow", "TabFixedWidth", "TabFixedHeight"),
+    "Page": _COMMON_PROPS + (
+        "Caption", "Cycle", "KeepScrollBarsVisible", "ScrollBars", "Zoom", "PictureSizeMode",
+        "PictureAlignment", "PictureTiling", "TransitionEffect", "TransitionPeriod",
+    ),
 }
 
 
@@ -230,43 +284,86 @@ def _property_names(target: Any) -> list[str]:
     return names
 
 
-def read_properties(target: Any) -> dict[str, Any]:
+def _hosts(target: Any) -> list[Any]:
+    """The extender plus the inner MSForms object, when they differ."""
+    hosts = [target]
+    try:
+        inner = target.Object
+    except Exception:  # noqa: BLE001
+        return hosts
+    if inner is not None and inner != target:
+        hosts.append(inner)
+    return hosts
+
+
+def _catalog_names(type_name: str) -> tuple[str, ...]:
+    return _CONTROL_PROPS.get(type_name, _COMMON_PROPS)
+
+
+def read_properties(target: Any, type_name: str = "") -> dict[str, Any]:
     """Read scalar designer properties. Pictures stay as a marker so apply leaves them alone."""
+    hosts = _hosts(target)
+    names: list[str] = []
+    seen: set[str] = set()
+
+    def add(name: str) -> None:
+        if not name or name.startswith("_") or name in _SKIP_READ:
+            return
+        key = name.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        names.append(name)
+
+    for host in hosts:
+        for name in _property_names(host):
+            add(name)
+    for name in _catalog_names(type_name):
+        add(name)
     out: dict[str, Any] = {}
-    for name in _property_names(target):
-        if name in _SKIP_READ:
-            continue
+    for name in names:
         if name in _PICTURES:
             out[name] = {"picture": True}
             continue
         if name == "Font":
+            for host in hosts:
+                try:
+                    out[name] = _read_font(host.Font)
+                    break
+                except Exception:  # noqa: BLE001
+                    continue
+            continue
+        for host in hosts:
             try:
-                out[name] = _read_font(target.Font)
+                scalar = _json_scalar(getattr(host, name))
             except Exception:  # noqa: BLE001
                 continue
-            continue
-        try:
-            value = getattr(target, name)
-        except Exception:  # noqa: BLE001
-            continue
-        scalar = _json_scalar(value)
-        if scalar is not None:
-            out[name] = scalar
+            if scalar is not None:
+                out[name] = scalar
+                break
     return out
 
 
 def _write_font(target: Any, spec: dict[str, Any]) -> None:
-    font = target.Font
-    if spec.get("name"):
-        font.Name = str(spec["name"])
-    if "size" in spec and spec["size"] is not None:
-        font.Size = float(spec["size"])
-    if "bold" in spec:
-        font.Bold = bool(spec["bold"])
-    if "italic" in spec:
-        font.Italic = bool(spec["italic"])
-    if "underline" in spec:
-        font.Underline = bool(spec["underline"])
+    last: Exception | None = None
+    for host in _hosts(target):
+        try:
+            font = host.Font
+            if spec.get("name"):
+                font.Name = str(spec["name"])
+            if "size" in spec and spec["size"] is not None:
+                font.Size = float(spec["size"])
+            if "bold" in spec:
+                font.Bold = bool(spec["bold"])
+            if "italic" in spec:
+                font.Italic = bool(spec["italic"])
+            if "underline" in spec:
+                font.Underline = bool(spec["underline"])
+            return
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+    if last is not None:
+        raise last
 
 
 def _coerce(name: str, value: Any) -> Any:
@@ -285,7 +382,16 @@ def _set_property(target: Any, name: str, value: Any) -> None:
         return
     if name in _SKIP_SET:
         return
-    setattr(target, name, _coerce(name, value))
+    coerced = _coerce(name, value)
+    last: Exception | None = None
+    for host in _hosts(target):
+        try:
+            setattr(host, name, coerced)
+            return
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+    if last is not None:
+        raise last
 
 
 def _bind(bindings: dict[str, dict[str, Any]], key: str, obj: Any, kind: str, opaque: bool, parent: str) -> None:
@@ -317,7 +423,7 @@ def _read_control(ctrl: Any, z: int, bindings: dict[str, dict[str, Any]], parent
         "type": type_name or "Unknown",
         "opaque": opaque,
         "z": z,
-        "properties": {} if opaque else read_properties(ctrl),
+        "properties": {} if opaque else read_properties(ctrl, type_name),
         "children": [],
     }
     _bind(bindings, key, ctrl, "control", opaque, parent)
@@ -340,6 +446,8 @@ def _read_pages(multipage: Any, bindings: dict[str, dict[str, Any]], parent: str
         name = _safe_str(page, "Name", f"Page{index + 1}")
         caption = _safe_str(page, "Caption", name)
         key = name
+        properties = read_properties(page, "Page")
+        properties.setdefault("Caption", caption)
         node = {
             "key": key,
             "name": name,
@@ -347,7 +455,7 @@ def _read_pages(multipage: Any, bindings: dict[str, dict[str, Any]], parent: str
             "type": "Page",
             "opaque": False,
             "z": index,
-            "properties": {"Caption": caption, "Name": name},
+            "properties": properties,
             "children": _read_controls(page, bindings, key),
         }
         _bind(bindings, key, page, "page", False, parent)
@@ -540,12 +648,16 @@ def _values_equal(current: Any, new: Any) -> bool:
 
 
 def _current_property(target: Any, name: str) -> Any:
-    try:
-        if name == "Font":
-            return _read_font(target.Font)
-        return _json_scalar(getattr(target, name))
-    except Exception:  # noqa: BLE001
-        return None
+    for host in _hosts(target):
+        try:
+            if name == "Font":
+                return _read_font(host.Font)
+            scalar = _json_scalar(getattr(host, name))
+        except Exception:  # noqa: BLE001
+            continue
+        if name == "Font" or scalar is not None:
+            return scalar
+    return None
 
 
 def _apply_properties(target: Any, properties: dict[str, Any], warnings: list[str], label: str) -> None:

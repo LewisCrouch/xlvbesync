@@ -1,0 +1,59 @@
+xlvbesync work-PC capability probe
+Starts a hidden Excel of its own. Does not save, and does not quit an Excel that was already open.
+If this hangs, Excel has a modal dialog open. Press Esc there, or Ctrl+C here.
+
+== Host ==
+[ ok ] PowerShell host - Windows PowerShell 5.1.26100.9444, CLR 4.0.30319.42000, 64-bit process
+[ ok ] Language mode - FullLanguage
+[ ok ] WDAC lockdown policy - __PSLockdownPolicy=not set
+[ ok ] Execution policy - MachinePolicy=Undefined; UserPolicy=Undefined; Process=Bypass; CurrentUser=Undefined; LocalMachine=Undefined
+
+== AppLocker and WDAC ==
+[ ok ] AppLocker policy - no SrpV2 policy key
+[ ok ] SAFER CodeIdentifiers - policy key present, DefaultLevel not set
+[warn] Device Guard / WDAC - code integrity=Enforced; user-mode=Audit
+       User-mode code integrity is what puts PowerShell into Constrained Language. Language mode is the result that matters.
+
+== Office and Trust Center ==
+[ ok ] Excel installation - ClickToRun 16.0.20326.20142; platform x64; x64; C:\Program Files\Microsoft Office\Root\Office16\EXCEL.EXE
+[ ok ] Excel.Application ProgID - registered
+[ ok ] AccessVBOM registry - HKCU user Office 16.0 AccessVBOM=1
+[ ok ] VBAWarnings registry - HKCU user Office 16.0 VBAWarnings=1 (enable all)
+[ ok ] HKCU registry write - created and deleted HKCU:\Software\XlvbesyncProbe (AccessVBOM was not changed)
+
+== Filesystem and encoding ==
+[ ok ] Temp create/delete - C:\Users\LEWISC~1\AppData\Local\Temp\xlvbesync-probe-313e709a86fb45558429e0a29a3ace13
+[ ok ] UTF-8 no BOM - U+00E9 round-trip, 4 bytes, no BOM
+[ ok ] cp1252 transcode - U+00E9 round-trips; U+1F600 is rejected
+[ ok ] Atomic file replace - [IO.File]::Replace swapped contents and left a backup
+
+== .NET capabilities ==
+[ ok ] Add-Type - XlvbesyncProbe389911
+[ ok ] FileSystemWatcher - constructed against the temp directory
+[ ok ] ZipArchive - wrote and read customUI/customUI14.xml
+[ ok ] Marshal.GetActiveObject - method is present (not called yet)
+[ ok ] SHA256 - in-process 32-byte digest
+
+== Excel COM and VBProject ==
+.. If this section hangs, press Esc in Excel or Ctrl+C here.
+[warn] Attach to running Excel - not running
+       Live inject attaches to an Excel that is already open. Launching a separate instance is the next check.
+.. Starting a hidden Excel instance.
+[ ok ] Excel.Application create - Excel 16.0; new process PID 672
+[ ok ] VBProject read - VBComponents.Count=2 on a new unsaved workbook
+[ ok ] VBProject write - added XlvbesyncProbeMod, read 6 line(s) back
+[ ok ] VBComponent export - 142 characters, cp1252, contains the probe function
+[ ok ] VBComponent import - removed, imported, read back, removed again
+[ ok ] Document module edit - ThisWorkbook AddFromString + DeleteLines restored the original line count
+[ ok ] Inject cycle timing - median 60.5 ms over 5 add/write/remove cycles (65.8, 60.9, 60.5, 58.3, 58.2)
+
+== cscript fallback ==
+[ ok ] cscript.exe - present; VBProject probe skipped because PowerShell COM write succeeded
+
+== Verdict ==
+STATUS ready exit=0
+A PowerShell port can do live extract and inject on this PC. Add-Type and FileSystemWatcher are available, so multi-instance discovery and a save watcher are available too. Measured median add/write/remove cycle: 60.5 ms.
+
+Paste this whole report back. It does not include workbook contents.
+
+Report written to C:\Users\lewiscrouch\OneDrive - Royal BAM Group nv\Desktop\xlvbesync\scripts\xlvbesync-capability-report.txt

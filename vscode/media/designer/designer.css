@@ -6,6 +6,7 @@ html, body {
   color: #000;
   font-family: Tahoma, "MS Sans Serif", sans-serif;
   font-size: 11px;
+  user-select: none;
 }
 
 button, input, select {
@@ -14,10 +15,89 @@ button, input, select {
   color: #000;
 }
 
+input, textarea {
+  user-select: text;
+}
+
 .shell {
-  display: grid;
-  grid-template-columns: 78px minmax(0, 1fr) 260px;
+  position: relative;
+  display: flex;
   height: 100vh;
+}
+
+.dock-root {
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+
+.dock-center {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.dock-middle {
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+
+.dock-edge.left, .dock-edge.right {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.dock-edge.top, .dock-edge.bottom {
+  display: flex;
+  flex-direction: row;
+  min-width: 0;
+}
+
+.dock-edge.empty {
+  display: none;
+}
+
+.pane.floating {
+  position: absolute;
+  z-index: 16;
+  box-shadow: 3px 3px 0 rgba(0, 0, 0, 0.35);
+  border: 1px solid #808080;
+  width: 200px;
+  height: 320px;
+}
+
+#toolbox.floating {
+  width: 78px;
+}
+
+#props.floating {
+  width: 260px;
+}
+
+.splitter {
+  flex: 0 0 4px;
+  background: #c0c0c0;
+}
+
+.dock-edge.left .splitter, .dock-edge.right .splitter {
+  cursor: row-resize;
+}
+
+.dock-edge.top .splitter, .dock-edge.bottom .splitter {
+  cursor: col-resize;
+}
+
+.dock-hint {
+  position: absolute;
+  z-index: 18;
+  background: rgba(10, 36, 106, 0.28);
+  pointer-events: none;
 }
 
 .pane-title {
@@ -26,6 +106,7 @@ button, input, select {
   font-weight: bold;
   padding: 2px 6px;
   letter-spacing: 0.2px;
+  cursor: move;
 }
 
 .toolbox, .props {
@@ -34,6 +115,8 @@ button, input, select {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
+  flex: 1;
 }
 
 .props {
@@ -82,6 +165,20 @@ button, input, select {
   overflow: auto;
   background: #808080;
   min-width: 0;
+  flex: 1;
+}
+
+.dock-edge.left, .dock-edge.right {
+  width: max-content;
+  max-width: 280px;
+}
+
+#toolbox { width: 78px; }
+#props { width: 260px; }
+
+.dock-edge.top .pane, .dock-edge.bottom .pane {
+  width: auto;
+  height: 180px;
 }
 
 .form-window {
@@ -91,6 +188,7 @@ button, input, select {
   border: 2px solid;
   border-color: #fff #404040 #404040 #fff;
   box-shadow: 1px 1px 0 #000;
+  overflow: hidden;
 }
 
 .caption {
@@ -102,7 +200,6 @@ button, input, select {
   gap: 6px;
   padding: 0 3px 0 4px;
   font-weight: bold;
-  user-select: none;
   cursor: default;
 }
 
@@ -124,6 +221,11 @@ button, input, select {
   line-height: 12px;
   text-align: center;
   font-weight: normal;
+}
+
+.client-wrap {
+  position: relative;
+  width: fit-content;
 }
 
 .client {

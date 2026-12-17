@@ -17,10 +17,18 @@
 #   Get-Content .\scripts\Test-XlvbesyncCapability.ps1 -Raw | Invoke-Expression
 #
 # Exit codes:
-#   0  VBProject write, open-workbook inject, xlam swap, Add-Type, and FileSystemWatcher work
+#   0  VBProject write, open-workbook inject, xlam swap, WebView2 round trip,
+#      local SQLite concurrency, Add-Type, and FileSystemWatcher work
 #   1  VBProject write works, but a secondary capability does not
 #   3  only the cscript fallback can drive VBProject
 #   2  VBProject automation is blocked
+
+param(
+    [switch]$SqliteChild,
+    [string]$SqliteDb = '',
+    [string]$SqliteWriter = 'child',
+    [int]$SqliteCount = 30
+)
 
 $ErrorActionPreference = 'Continue'
 
@@ -35,6 +43,11 @@ $script:PsImport = $false
 $script:PsDocument = $false
 $script:PsOpenInject = $false
 $script:PsAddinSwap = $false
+$script:WebViewOk = $false
+$script:WebViewChecked = $false
+$script:SqliteLocalOk = $false
+$script:SqliteShareFailed = $false
+$script:SqliteShareOk = $false
 $script:ExcelVersion = $null
 $script:AddTypeOk = $false
 $script:WatcherOk = $false
@@ -1586,10 +1599,12 @@ function Test-ExcelAutomation {
             try { $excel.AutomationSecurity = 1 } catch { }
             Test-OpenWorkbookInject -Excel $excel
             Test-AddinSwap -Excel $excel
+            Test-WebViewHost -Excel $excel
         }
         else {
             Add-ProbeResult 'Open workbook inject' 'warn' 'skipped because VBProject write failed'
             Add-ProbeResult 'xlam unload-and-swap' 'warn' 'skipped because VBProject write failed'
+            Test-WebViewHost -Excel $null
         }
     }
     catch {
@@ -1776,11 +1791,684 @@ WScript.Quit 0
     }
 }
 
+function Initialize-ProbeSqlite {
+    if ('XlvProbe.Sqlite' -as [type]) { return }
+    $dll = Join-Path $env:SystemRoot 'System32\winsqlite3.dll'
+    if (-not (Test-Path -LiteralPath $dll)) {
+        throw 'winsqlite3.dll is not in System32'
+    }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace XlvProbe
+{
+    public static class Sqlite
+    {
+        public const int Ok = 0;
+        public const int Row = 100;
+        public const int Done = 101;
+        public static readonly IntPtr Transient = new IntPtr(-1);
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_open16")]
+        public static extern int Open16([MarshalAs(UnmanagedType.LPWStr)] string filename, out IntPtr db);
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_close")]
+        public static extern int Close(IntPtr db);
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_busy_timeout")]
+        public static extern int BusyTimeout(IntPtr db, int ms);
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_prepare16_v2")]
+        public static extern int Prepare16(IntPtr db, [MarshalAs(UnmanagedType.LPWStr)] string sql, int nByte, out IntPtr stmt, out IntPtr tail);
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_step")]
+        public static extern int Step(IntPtr stmt);
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_finalize")]
+        public static extern int FinalizeStmt(IntPtr stmt);
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_reset")]
+        public static extern int Reset(IntPtr stmt);
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_bind_int")]
+        public static extern int BindInt(IntPtr stmt, int index, int value);
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_bind_text16")]
+        public static extern int BindText16(IntPtr stmt, int index, [MarshalAs(UnmanagedType.LPWStr)] string value, int nBytes, IntPtr destructor);
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_column_int")]
+        public static extern int ColumnInt(IntPtr stmt, int index);
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_column_text16")]
+        public static extern IntPtr ColumnText16(IntPtr stmt, int index);
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "sqlite3_errmsg16")]
+        public static extern IntPtr Errmsg16(IntPtr db);
+
+        public static void Check(IntPtr db, int rc, string what)
+        {
+            if (rc == Ok || rc == Row || rc == Done) return;
+            string msg = db == IntPtr.Zero ? "" : Marshal.PtrToStringUni(Errmsg16(db));
+            throw new InvalidOperationException(what + " failed (" + rc + "): " + msg);
+        }
+
+        public static IntPtr Open(string path)
+        {
+            IntPtr db;
+            Check(IntPtr.Zero, Open16(path, out db), "open");
+            Check(db, BusyTimeout(db, 5000), "busy_timeout");
+            return db;
+        }
+
+        public static void Exec(IntPtr db, string sql)
+        {
+            IntPtr stmt;
+            IntPtr tail;
+            Check(db, Prepare16(db, sql, -1, out stmt, out tail), sql);
+            try
+            {
+                int rc = Step(stmt);
+                while (rc == Row) rc = Step(stmt);
+                Check(db, rc, sql);
+            }
+            finally
+            {
+                FinalizeStmt(stmt);
+            }
+        }
+
+        public static string ScalarText(IntPtr db, string sql)
+        {
+            IntPtr stmt;
+            IntPtr tail;
+            Check(db, Prepare16(db, sql, -1, out stmt, out tail), sql);
+            try
+            {
+                int rc = Step(stmt);
+                Check(db, rc, sql);
+                if (rc != Row) return "";
+                return Marshal.PtrToStringUni(ColumnText16(stmt, 0));
+            }
+            finally
+            {
+                FinalizeStmt(stmt);
+            }
+        }
+
+        public static int ScalarInt(IntPtr db, string sql)
+        {
+            IntPtr stmt;
+            IntPtr tail;
+            Check(db, Prepare16(db, sql, -1, out stmt, out tail), sql);
+            try
+            {
+                int rc = Step(stmt);
+                Check(db, rc, sql);
+                if (rc != Row) return -1;
+                return ColumnInt(stmt, 0);
+            }
+            finally
+            {
+                FinalizeStmt(stmt);
+            }
+        }
+
+        public static string Setup(string path, string mode)
+        {
+            IntPtr db = Open(path);
+            try
+            {
+                string actual = ScalarText(db, "PRAGMA journal_mode=" + mode);
+                Exec(db, "PRAGMA synchronous=FULL");
+                Exec(db, "CREATE TABLE IF NOT EXISTS probe (writer TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(writer, n))");
+                return actual;
+            }
+            finally
+            {
+                Close(db);
+            }
+        }
+
+        public static void WriteBatch(string path, string writer, int count)
+        {
+            IntPtr db = Open(path);
+            try
+            {
+                IntPtr stmt;
+                IntPtr tail;
+                Check(db, Prepare16(db, "INSERT INTO probe(writer, n) VALUES (?, ?)", -1, out stmt, out tail), "prepare insert");
+                try
+                {
+                    for (int n = 1; n <= count; n++)
+                    {
+                        Exec(db, "BEGIN IMMEDIATE");
+                        try
+                        {
+                            Check(db, BindText16(stmt, 1, writer, -1, Transient), "bind writer");
+                            Check(db, BindInt(stmt, 2, n), "bind n");
+                            int rc = Step(stmt);
+                            while (rc == Row) rc = Step(stmt);
+                            Check(db, rc, "insert");
+                            Exec(db, "COMMIT");
+                        }
+                        catch
+                        {
+                            try { Exec(db, "ROLLBACK"); } catch { }
+                            throw;
+                        }
+                        finally
+                        {
+                            Reset(stmt);
+                        }
+                    }
+                }
+                finally
+                {
+                    FinalizeStmt(stmt);
+                }
+            }
+            finally
+            {
+                Close(db);
+            }
+        }
+
+        public static string Verify(string path)
+        {
+            IntPtr db = Open(path);
+            try
+            {
+                int total = ScalarInt(db, "SELECT COUNT(*) FROM probe");
+                int parents = ScalarInt(db, "SELECT COUNT(*) FROM probe WHERE writer='parent'");
+                int children = ScalarInt(db, "SELECT COUNT(*) FROM probe WHERE writer='child'");
+                string integrity = ScalarText(db, "PRAGMA integrity_check");
+                return total + "," + parents + "," + children + "," + integrity;
+            }
+            finally
+            {
+                Close(db);
+            }
+        }
+    }
+}
+'@ -ErrorAction Stop | Out-Null
+}
+
+function Invoke-SqliteChild {
+    try {
+        Initialize-ProbeSqlite
+        [XlvProbe.Sqlite]::WriteBatch($SqliteDb, $SqliteWriter, $SqliteCount)
+        exit 0
+    }
+    catch {
+        [Console]::Error.WriteLine($_.Exception.Message)
+        exit 1
+    }
+}
+
+function Format-ProcessArgument {
+    param([string]$Value)
+    if ($null -eq $Value) { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    return '"' + ($Value -replace '"', '\"') + '"'
+}
+
+function Start-ProbeProcess {
+    # Start-Process -PassThru leaves ExitCode empty when stdout is redirected.
+    param(
+        [string]$FilePath,
+        [string[]]$ArgumentList,
+        [int]$TimeoutMs
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = (($ArgumentList | ForEach-Object { Format-ProcessArgument $_ }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $finished = $proc.WaitForExit($TimeoutMs)
+    if (-not $finished) {
+        try { $proc.Kill() } catch { }
+    }
+    $proc.WaitForExit() | Out-Null
+    $stdout = ''
+    $stderr = ''
+    try { $stdout = [string]$outTask.Result } catch { }
+    try { $stderr = [string]$errTask.Result } catch { }
+    return [pscustomobject]@{
+        ExitCode = $proc.ExitCode
+        TimedOut = (-not $finished)
+        StdOut   = $(if ($null -eq $stdout) { '' } else { $stdout.Trim() })
+        StdErr   = $(if ($null -eq $stderr) { '' } else { $stderr.Trim() })
+    }
+}
+
+function Remove-SqliteSidecars {
+    param([string]$Path)
+    foreach ($suffix in @('', '-journal', '-wal', '-shm')) {
+        $candidate = $Path + $suffix
+        if (Test-Path -LiteralPath $candidate) {
+            Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Invoke-SqlitePair {
+    param(
+        [string]$Path,
+        [string]$Mode
+    )
+    Initialize-ProbeSqlite
+    Remove-SqliteSidecars -Path $Path
+    $actual = [string]([XlvProbe.Sqlite]::Setup($Path, $Mode))
+    # SQLite reports the mode in lower case ("wal", "delete").
+    if ($actual.ToLowerInvariant() -ne $Mode.ToLowerInvariant()) {
+        throw "journal_mode=$Mode kept $actual"
+    }
+    $child = $null
+    try {
+        # The child is started first so both writers overlap. Its stdout is
+        # drained on a background read, so this thread can write immediately.
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'powershell.exe'
+        $psi.Arguments = (@(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', $PSCommandPath,
+            '-SqliteChild',
+            '-SqliteDb', $Path,
+            '-SqliteWriter', 'child',
+            '-SqliteCount', "$SqliteCount"
+        ) | ForEach-Object { Format-ProcessArgument $_ }) -join ' '
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $child = New-Object System.Diagnostics.Process
+        $child.StartInfo = $psi
+        [void]$child.Start()
+        $outTask = $child.StandardOutput.ReadToEndAsync()
+        $errTask = $child.StandardError.ReadToEndAsync()
+        [XlvProbe.Sqlite]::WriteBatch($Path, 'parent', $SqliteCount)
+        if (-not $child.WaitForExit(60000)) {
+            try { $child.Kill() } catch { }
+            $child.WaitForExit() | Out-Null
+            throw 'SQLite child timed out'
+        }
+        $child.WaitForExit() | Out-Null
+    }
+    catch {
+        if ($null -ne $child -and -not $child.HasExited) { try { $child.Kill() } catch { } }
+        throw
+    }
+    $childErr = ''
+    try { $childErr = [string]$errTask.Result } catch { }
+    if ($child.ExitCode -ne 0) {
+        throw ("child exit {0} {1}" -f $child.ExitCode, $(if ($null -eq $childErr) { '' } else { $childErr.Trim() }))
+    }
+    $summary = [string]([XlvProbe.Sqlite]::Verify($Path))
+    $parts = $summary.Split(',')
+    $expected = $SqliteCount * 2
+    if ($parts.Length -lt 4 -or [int]$parts[0] -ne $expected -or [int]$parts[1] -ne $SqliteCount -or [int]$parts[2] -ne $SqliteCount -or $parts[3] -ne 'ok') {
+        throw "verify $summary"
+    }
+    return $actual
+}
+
+function Get-ProbeNetworkRoots {
+    $roots = @()
+    try {
+        $drives = [System.IO.DriveInfo]::GetDrives()
+    }
+    catch {
+        return @()
+    }
+    foreach ($drive in $drives) {
+        try {
+            if ($drive.DriveType -ne [System.IO.DriveType]::Network) { continue }
+            if (-not $drive.IsReady) { continue }
+        }
+        catch { continue }
+        $roots += [string]$drive.Name
+    }
+    return $roots
+}
+
+function Test-Sqlite {
+    Add-ProbeSection 'SQLite'
+    $dll = Join-Path $env:SystemRoot 'System32\winsqlite3.dll'
+    if (-not (Test-Path -LiteralPath $dll)) {
+        Add-ProbeResult 'SQLite library' 'fail' 'winsqlite3.dll is not in System32' (
+            'Windows 10 and 11 include this library. The probe does not download SQLite.'
+        )
+        return
+    }
+    if ([string]::IsNullOrWhiteSpace($script:TempDir)) {
+        Add-ProbeResult 'SQLite local' 'fail' 'temp directory is not available'
+        return
+    }
+    if ([string]::IsNullOrWhiteSpace($PSCommandPath)) {
+        Add-ProbeResult 'SQLite local' 'fail' 'the probe script path is unknown, so a second process cannot be started' (
+            'Run this file with powershell.exe -File so the child process can re-enter it.'
+        )
+        return
+    }
+    try {
+        Initialize-ProbeSqlite
+        Add-ProbeResult 'SQLite library' 'ok' 'winsqlite3.dll'
+    }
+    catch {
+        Add-ProbeResult 'SQLite library' 'fail' (Get-ErrorDetail $_)
+        return
+    }
+
+    $localOk = $true
+    foreach ($mode in @('WAL', 'DELETE')) {
+        $db = Join-Path $script:TempDir ("probe-{0}.db" -f $mode.ToLower())
+        try {
+            Invoke-SqlitePair -Path $db -Mode $mode | Out-Null
+            Add-ProbeResult ("SQLite local {0}" -f $mode) 'ok' (
+                'two processes inserted {0} rows each; integrity_check ok' -f $SqliteCount
+            )
+        }
+        catch {
+            $localOk = $false
+            Add-ProbeResult ("SQLite local {0}" -f $mode) 'fail' (Get-ErrorDetail $_) (
+                'Each process opens the same file. WAL is for a local disk; DELETE is the share mode.'
+            )
+        }
+        finally {
+            Remove-SqliteSidecars -Path $db
+        }
+    }
+    $script:SqliteLocalOk = $localOk
+
+    $roots = @(Get-ProbeNetworkRoots)
+    if ($roots.Count -eq 0) {
+        Add-ProbeResult 'SQLite network share' 'warn' 'no writable network drive is mapped, so share locking was not exercised'
+        return
+    }
+    foreach ($rootPath in $roots) {
+        $folder = Join-Path $rootPath ("xlvbesync-probe-" + [guid]::NewGuid().ToString('n').Substring(0, 8))
+        try {
+            New-Item -ItemType Directory -Path $folder -ErrorAction Stop | Out-Null
+        }
+        catch {
+            continue
+        }
+        try {
+            $walKept = ''
+            try {
+                $walKept = [string]([XlvProbe.Sqlite]::Setup((Join-Path $folder 'probe-wal.db'), 'WAL'))
+            }
+            catch {
+                $walKept = Get-ErrorDetail $_
+            }
+            Invoke-SqlitePair -Path (Join-Path $folder 'probe-delete.db') -Mode 'DELETE' | Out-Null
+            $script:SqliteShareOk = $true
+            Add-ProbeResult 'SQLite network share' 'ok' (
+                '{0} DELETE writers committed; WAL request kept {1}' -f $rootPath, $walKept
+            )
+            return
+        }
+        catch {
+            $script:SqliteShareFailed = $true
+            Add-ProbeResult 'SQLite network share' 'fail' ("{0} {1}" -f $rootPath, (Get-ErrorDetail $_)) (
+                'On a share use the DELETE journal, a busy timeout, and short transactions. WAL needs shared memory.'
+            )
+            return
+        }
+        finally {
+            Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Add-ProbeResult 'SQLite network share' 'warn' 'a network drive is mapped, but none accepted a probe folder'
+}
+
+function Get-WebView2Runtime {
+    $guid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    $keys = @(
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$guid",
+        "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$guid"
+    )
+    $version = $null
+    foreach ($key in $keys) {
+        try {
+            if (-not (Test-Path -LiteralPath $key)) { continue }
+            $pv = [string](Get-ItemProperty -LiteralPath $key -ErrorAction Stop).pv
+            if ($pv -and -not $version) { $version = $pv }
+        }
+        catch { }
+    }
+    $folders = @()
+    if (${env:ProgramFiles(x86)}) { $folders += (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\EdgeWebView\Application') }
+    if ($env:ProgramFiles) { $folders += (Join-Path $env:ProgramFiles 'Microsoft\EdgeWebView\Application') }
+    foreach ($folder in $folders) {
+        if (-not (Test-Path -LiteralPath $folder)) { continue }
+        $exe = Get-ChildItem -LiteralPath $folder -Filter 'msedgewebview2.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($exe) { return $(if ($version) { $version } else { $exe.Directory.Name }) }
+    }
+    return $version
+}
+
+function Invoke-WebViewRoundTrip {
+    param([string]$Marker)
+    $bundle = Join-Path $PSScriptRoot 'webview2'
+    $source = Join-Path $bundle 'XlvProbeWebView.cs'
+    $core = Join-Path $bundle 'lib\net462\Microsoft.Web.WebView2.Core.dll'
+    $winforms = Join-Path $bundle 'lib\net462\Microsoft.Web.WebView2.WinForms.dll'
+    $bits = if ([Environment]::Is64BitProcess) { '64' } else { '32' }
+    $framework = if ($bits -eq '64') { 'Framework64' } else { 'Framework' }
+    $arch = if ($bits -eq '64') { 'win-x64' } else { 'win-x86' }
+    $csc = Join-Path $env:WINDIR "Microsoft.NET\$framework\v4.0.30319\csc.exe"
+    $loader = Join-Path $bundle "runtimes\$arch\native\WebView2Loader.dll"
+    foreach ($needed in @($source, $csc, $core, $winforms, $loader)) {
+        if (-not (Test-Path -LiteralPath $needed)) {
+            Add-ProbeResult 'WebView2 form' 'fail' ("missing {0}" -f $needed) (
+                'The probe compiles scripts\webview2\XlvProbeWebView.cs with the .NET Framework csc.exe.'
+            )
+            return
+        }
+    }
+    $work = Join-Path $script:TempDir 'webview-host'
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+    Copy-Item -LiteralPath $core -Destination (Join-Path $work 'Microsoft.Web.WebView2.Core.dll') -Force
+    Copy-Item -LiteralPath $winforms -Destination (Join-Path $work 'Microsoft.Web.WebView2.WinForms.dll') -Force
+    Copy-Item -LiteralPath $loader -Destination (Join-Path $work 'WebView2Loader.dll') -Force
+    $exe = Join-Path $work 'XlvProbeWebView.exe'
+    $compileOut = Join-Path $work 'csc.out'
+    $compileErr = Join-Path $work 'csc.err'
+    $compile = Start-Process -FilePath $csc -ArgumentList @(
+        '/nologo', '/target:exe', "/out:$exe",
+        '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll',
+        "/r:$work\Microsoft.Web.WebView2.Core.dll",
+        "/r:$work\Microsoft.Web.WebView2.WinForms.dll",
+        $source
+    ) -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $compileOut -RedirectStandardError $compileErr
+    if ($compile.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $exe)) {
+        $detail = ''
+        foreach ($log in @($compileOut, $compileErr)) {
+            if (Test-Path -LiteralPath $log) { $detail += [string](Get-Content -LiteralPath $log -Raw) }
+        }
+        Add-ProbeResult 'WebView2 form' 'fail' (($detail -replace '\s+', ' ').Trim()) (
+            'csc.exe has to be able to compile a WinForms program that references the vendored WebView2 assemblies.'
+        )
+        return
+    }
+    $userData = Join-Path $work 'userdata'
+    New-Item -ItemType Directory -Force -Path $userData | Out-Null
+    $hostRun = Start-ProbeProcess -FilePath $exe -ArgumentList @($Marker, $userData) -TimeoutMs 25000
+    if ($hostRun.TimedOut) {
+        Add-ProbeResult 'WebView2 form' 'fail' 'helper still running after 25s' (
+            'A modal dialog in the WebView2 window can stall the helper the same way Excel can.'
+        )
+        return
+    }
+    $output = [string]$hostRun.StdOut
+    $prefix = 'WEBVIEW_OK '
+    if ($hostRun.ExitCode -eq 0 -and $output.StartsWith($prefix) -and $output.Substring($prefix.Length) -eq $Marker) {
+        $script:WebViewOk = $true
+        Add-ProbeResult 'WebView2 form' 'ok' 'JavaScript received the Excel cell and posted the same text back'
+        return
+    }
+    $detail = (('{0} {1}' -f $output, $hostRun.StdErr) -replace '\s+', ' ').Trim()
+    Add-ProbeResult 'WebView2 form' 'fail' $detail (
+        'Install the Microsoft Edge WebView2 Runtime. The host assemblies travel with this script; the runtime does not.'
+    )
+}
+
+function Remove-ProbeComponent {
+    param($Project, [string]$Name)
+    if ($null -eq $Project) { return }
+    try { $count = [int]$Project.VBComponents.Count } catch { return }
+    for ($i = $count; $i -ge 1; $i--) {
+        try {
+            $item = $Project.VBComponents.Item($i)
+            if ([string]$item.Name -eq $Name) {
+                $Project.VBComponents.Remove($item)
+            }
+        }
+        catch { }
+    }
+}
+
+function Test-VbaWebBrowser {
+    param($Excel, [string]$Marker)
+    $wb = $null
+    $project = $null
+    $moduleText = @'
+Public Function XlvProbeWebRoundTrip(ByVal text As String) As String
+    On Error GoTo Fail
+    On Error Resume Next
+    frmXlvProbeWeb.StartUpPosition = 0
+    frmXlvProbeWeb.Left = -2000
+    frmXlvProbeWeb.Top = -2000
+    On Error GoTo Fail
+    frmXlvProbeWeb.Show 0
+    Dim browser As Object
+    Set browser = frmXlvProbeWeb.Controls("Web")
+    On Error Resume Next
+    browser.Silent = True
+    On Error GoTo Fail
+    browser.Navigate "about:blank"
+    Dim started As Single
+    started = Timer
+    Do While browser.ReadyState <> 4
+        If (Timer - started) > 10 Then Err.Raise 1001, , "browser did not become ready"
+        DoEvents
+    Loop
+    browser.Document.Open
+    browser.Document.Write "<html><body><p id=""p""></p></body></html>"
+    browser.Document.Close
+    browser.Document.parentWindow.execScript "document.getElementById('p').textContent = '" & Replace(text, "'", "") & "';", "JavaScript"
+    XlvProbeWebRoundTrip = CStr(browser.Document.getElementById("p").innerText)
+    Unload frmXlvProbeWeb
+    Exit Function
+Fail:
+    Dim description As String
+    description = Err.Description
+    On Error Resume Next
+    Unload frmXlvProbeWeb
+    Err.Raise 1002, "XlvProbeWebRoundTrip", description
+End Function
+'@
+    try {
+        $wb = Invoke-ComRetry { $Excel.Workbooks.Add() }
+        $project = Invoke-ComRetry { $wb.VBProject }
+        $form = Invoke-ComRetry { $project.VBComponents.Add(3) }
+        Invoke-ComRetry { $form.Name = 'frmXlvProbeWeb' } | Out-Null
+        $control = Invoke-ComRetry { $form.Designer.Controls.Add('Shell.Explorer.2') }
+        Invoke-ComRetry { $control.Name = 'Web' } | Out-Null
+        $module = Invoke-ComRetry { $project.VBComponents.Add(1) }
+        Invoke-ComRetry { $module.Name = 'modXlvProbeWeb' } | Out-Null
+        Invoke-ComRetry { $module.CodeModule.AddFromString($moduleText) } | Out-Null
+        $got = [string](Invoke-ComRetry { $Excel.Run('XlvProbeWebRoundTrip', $Marker) })
+        if ($got -ne $Marker) { throw "VBA browser returned $got" }
+        Add-ProbeResult 'VBA WebBrowser form' 'ok' 'Shell.Explorer ran script that placed the Excel value in the document'
+    }
+    catch {
+        Add-ProbeResult 'VBA WebBrowser form' 'warn' (Get-ErrorDetail $_) (
+            'A VBA UserForm can host the old IE browser control only. WebView2 is not an ActiveX control.'
+        )
+    }
+    finally {
+        if ($null -ne $project) {
+            Remove-ProbeComponent -Project $project -Name 'modXlvProbeWeb'
+            Remove-ProbeComponent -Project $project -Name 'frmXlvProbeWeb'
+        }
+        if ($null -ne $wb) {
+            try { $wb.Close($false) } catch { }
+        }
+        Release-ComObject $project
+        Release-ComObject $wb
+    }
+}
+
+function Test-WebViewHost {
+    param($Excel)
+    $script:WebViewChecked = $true
+    Add-ProbeSection 'WebView form'
+    $version = Get-WebView2Runtime
+    if ($version) {
+        Add-ProbeResult 'WebView2 runtime' 'ok' ("Evergreen {0}" -f $version)
+    }
+    else {
+        Add-ProbeResult 'WebView2 runtime' 'fail' 'Evergreen runtime not found' (
+            'Install the Microsoft Edge WebView2 Runtime. A VBA UserForm cannot host WebView2.'
+        )
+    }
+    if ($null -eq $Excel -or -not $script:PsVbomWrite) {
+        Add-ProbeResult 'WebView2 form' 'warn' 'skipped because VBProject write failed'
+        Add-ProbeResult 'VBA WebBrowser form' 'warn' 'skipped because VBProject write failed'
+        return
+    }
+    if (-not $version) {
+        Add-ProbeResult 'WebView2 form' 'fail' 'skipped because the WebView2 runtime is not installed' (
+            'Install the Microsoft Edge WebView2 Runtime.'
+        )
+        Test-VbaWebBrowser -Excel $Excel -Marker 'XlvProbeWeb-42'
+        return
+    }
+    $wb = $null
+    try {
+        $wb = Invoke-ComRetry { $Excel.Workbooks.Add() }
+        $sheet = Invoke-ComRetry { $wb.Worksheets.Item(1) }
+        Invoke-ComRetry { $sheet.Range('A1').Value2 = 'XlvProbeWeb-42' } | Out-Null
+        $marker = [string](Invoke-ComRetry { $sheet.Range('A1').Value2 })
+        if ($marker -ne 'XlvProbeWeb-42') { throw "Excel read back $marker" }
+        Invoke-ComRetry { $wb.Close($false) } | Out-Null
+        Release-ComObject $sheet
+        Release-ComObject $wb
+        $wb = $null
+        Invoke-WebViewRoundTrip -Marker $marker
+    }
+    catch {
+        Add-ProbeResult 'WebView2 form' 'fail' (Get-ErrorDetail $_) (
+            'The helper receives the cell value as an argument and never attaches to Excel.'
+        )
+    }
+    finally {
+        if ($null -ne $wb) {
+            try { $wb.Close($false) } catch { }
+            Release-ComObject $wb
+        }
+    }
+    Test-VbaWebBrowser -Excel $Excel -Marker 'XlvProbeWeb-42'
+}
+
 function Get-ExitCode {
     $core = $script:PsExcel -and $script:PsVbomRead -and $script:PsVbomWrite -and
         $script:PsImport -and $script:PsDocument
     if ($core -and $script:AddTypeOk -and $script:WatcherOk -and
-        $script:PsOpenInject -and $script:PsAddinSwap) { return 0 }
+        $script:PsOpenInject -and $script:PsAddinSwap -and
+        $script:WebViewOk -and $script:SqliteLocalOk -and
+        -not $script:SqliteShareFailed) { return 0 }
     if ($core) { return 1 }
     if ($script:PsExcel -and $script:PsVbomRead -and $script:PsVbomWrite) { return 1 }
     if ($script:CscriptWrite) { return 3 }
@@ -1798,8 +2486,15 @@ function Write-Verdict {
 
     switch ($Code) {
         0 {
+            $share = ''
+            if ($script:SqliteShareOk) {
+                $share = ' The same DELETE round also passed on a mapped network drive.'
+            }
+            elseif (-not $script:SqliteShareFailed) {
+                $share = ' No writable network drive was mapped, so share locking was not exercised.'
+            }
             Add-ProbeLine ('STATUS ready exit=0')
-            Add-ProbeLine ('A PowerShell port can do live extract and inject on this PC, including injection into an already-open workbook and an installed .xlam unload-and-swap. Add-Type and FileSystemWatcher are available, so multi-instance discovery and a save watcher are available too.{0}' -f $timing)
+            Add-ProbeLine ('A PowerShell port can do live extract and inject on this PC, including injection into an already-open workbook and an installed .xlam unload-and-swap. A form can pass an Excel value into JavaScript and get it back. SQLite can take concurrent writers on a local disk; on a share use one .db, the DELETE journal, a busy timeout, and short transactions, with each Excel session opening the file itself.{0} Add-Type and FileSystemWatcher are available, so multi-instance discovery and a save watcher are available too.{1}' -f $share, $timing)
         }
         1 {
             $gaps = @()
@@ -1809,6 +2504,9 @@ function Write-Verdict {
             if (-not $script:PsDocument) { $gaps += 'document-module in-place edit' }
             if (-not $script:PsOpenInject) { $gaps += 'open-workbook inject' }
             if (-not $script:PsAddinSwap) { $gaps += 'xlam unload-and-swap' }
+            if (-not $script:WebViewOk) { $gaps += 'WebView2 form' }
+            if (-not $script:SqliteLocalOk) { $gaps += 'SQLite local concurrency' }
+            if ($script:SqliteShareFailed) { $gaps += 'SQLite on the network share' }
             Add-ProbeLine 'STATUS degraded exit=1'
             Add-ProbeLine ('Live VBProject write works.{0} Missing: {1}.' -f $timing, ($gaps -join '; '))
         }
@@ -1842,13 +2540,22 @@ Add-ProbeLine 'xlvbesync work-PC capability probe'
 Add-ProbeLine 'Starts a hidden Excel of its own. Throwaway workbooks stay in TEMP and are deleted. Does not save or quit an Excel that was already open.'
 Add-ProbeLine 'If this hangs, Excel has a modal dialog open. Press Esc there, or Ctrl+C here.'
 
+if ($SqliteChild) {
+    Invoke-SqliteChild
+}
+
 Test-HostEnvironment
 Test-PolicyPresence
 Test-OfficeRegistration
 Test-Filesystem
 Test-DotNetCapabilities
+Test-Sqlite
 Test-ExcelAutomation
 Test-CscriptFallback
+
+if (-not $script:WebViewChecked) {
+    Test-WebViewHost -Excel $null
+}
 
 $code = Get-ExitCode
 Write-Verdict -Code $code

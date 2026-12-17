@@ -51,6 +51,10 @@ class FormRoundTripTests(unittest.TestCase):
                 opened = host.open(dest)
                 model = opened["model"]
                 self.assertEqual(model["name"], "frmMove")
+                form_props = model["properties"]
+                self.assertEqual(form_props.get("Caption"), "frmMove", form_props)
+                self.assertAlmostEqual(float(form_props["Width"]), 240, delta=1)
+                self.assertGreater(float(form_props["InsideWidth"]), 100)
                 model["children"].append(
                     {
                         "key": "btnGo",
@@ -65,6 +69,17 @@ class FormRoundTripTests(unittest.TestCase):
                             "Width": 72,
                             "Height": 24,
                         },
+                        "children": [],
+                    }
+                )
+                model["children"].append(
+                    {
+                        "key": "lblHi",
+                        "name": "lblHi",
+                        "progId": "Forms.Label.1",
+                        "type": "Label",
+                        "opaque": False,
+                        "properties": {"Caption": "Hi", "Left": 12, "Top": 12, "Width": 48, "Height": 18},
                         "children": [],
                     }
                 )
@@ -91,6 +106,12 @@ class FormRoundTripTests(unittest.TestCase):
                     self.assertEqual(props.get("Caption"), "Go", props)
                     self.assertAlmostEqual(float(props["Left"]), 24, delta=0.6)
                     self.assertAlmostEqual(float(props["Top"]), 36, delta=0.6)
+                    self.assertIn("BackColor", props)
+                    self.assertIn("TabIndex", props)
+                    self.assertIn("TakeFocusOnClick", props)
+                    labels = [c for c in again["model"]["children"] if c.get("name") == "lblHi"]
+                    self.assertEqual(len(labels), 1)
+                    self.assertIn("SpecialEffect", labels[0]["properties"])
 
                     props["Left"] = 48
                     props["Top"] = 12
